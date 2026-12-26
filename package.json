@@ -1,0 +1,16 @@
+{
+  "name": "livedesk",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "LiveDesk - real TikTok LIVE dashboard for one creator",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "dependencies": {
+    "tiktok-live-connector": "^2.6.0"
+  }
+}
