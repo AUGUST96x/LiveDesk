@@ -11,7 +11,7 @@
 
 import http from 'node:http';
 import { readFile } from 'node:fs/promises';
-import { TikTokLiveConnection } from 'tiktok-live-connector';
+import { TikTokLiveConnection, SignConfig } from 'tiktok-live-connector';
 
 const PORT = Number(process.env.PORT || 7860);
 const HTML_URL = new URL('./index.html', import.meta.url);
@@ -38,6 +38,20 @@ const giftCatalog = new Map();
 let giftCatalogAt = 0;
 
 function log(...a) { console.log(new Date().toISOString(), ...a); }
+
+// Euler Stream signing key, when the deployment has one. Set once at module load, so it is
+// in place before the first TikTokLiveConnection is ever constructed. Unset means the library
+// runs exactly as it does without a key: no warning, no behaviour change.
+// The key is never logged, printed or written anywhere, not even partly.
+const EULER_API_KEY = String(process.env.EULER_API_KEY || '').trim();
+if (EULER_API_KEY) {
+  try {
+    SignConfig.apiKey = EULER_API_KEY;
+    log('Euler Stream signing key applied');
+  } catch (e) {
+    log('Euler Stream signing key could not be applied:', (e && e.message) || 'unknown error');
+  }
+}
 
 function normHandle(raw) {
   if (raw == null) return null;
@@ -159,7 +173,9 @@ async function checkRoom(s) {
   const socketFresh = s.conn && Date.now() - (s.lastSocketEvent || 0) < 120000;
   if (status === 2) {
     s.state = 'live';
-    s.error = null;
+    // keep a socket error visible: the room endpoint answering does not explain why the
+    // event feed is down, and wiping it here hid the reason every 8 seconds.
+    if (s.error && !/^socket:/.test(s.error)) s.error = null;
   } else if (!socketFresh) {
     s.state = 'offline';
     s.error = null;
@@ -613,6 +629,10 @@ async function connectSocket(s) {
     s.mode = 'basic';
     if (/rate.?limit/i.test(msg)) s.lastConnect = Date.now() + 60 * 1000;
     scheduleReconnect(s, 'connect failed');
+    // the sign server sends retry-after; waiting that long stops the retries from burning
+    // the same quota that is already exhausted.
+    const wait = Number(e && e.retryAfter);
+    if (Number.isFinite(wait) && wait > 0) s.nextConnectAt = Date.now() + Math.min(wait, 15 * 60 * 1000);
   } finally {
     s.connecting = false;
     s.updatedAt = Date.now();
