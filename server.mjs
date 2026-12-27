@@ -18,6 +18,8 @@ const HTML_URL = new URL('./index.html', import.meta.url);
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 const IDLE_DISCONNECT_MS = 90 * 1000;   // drop the socket when nobody is looking
+const RECONNECT_MIN_MS = 3 * 1000;      // first retry after a drop
+const RECONNECT_MAX_MS = 60 * 1000;     // cap for the exponential backoff
 const KEEP_SNAPSHOT_MS = 30 * 60 * 1000;
 const TICK_MS = 8 * 1000;               // housekeeping + room refresh
 const SAMPLE_MS = 10 * 1000;
@@ -118,6 +120,10 @@ function newSession(handle) {
     unknownGifts: 0,
     combo: new Map(),
     connecting: false,
+    connAttempts: 0,
+    nextConnectAt: 0,
+    pausedAt: null,
+    feedSince: 0,
     raw: null,
   };
 }
@@ -212,6 +218,7 @@ function pushSample(s) {
 }
 
 function pushEvent(s, ev) {
+  s.updatedAt = Date.now();
   s.events.unshift(ev);
   if (s.events.length > MAX_EVENTS) s.events.pop();
 }
@@ -224,9 +231,22 @@ function listen(conn, ev, fn) {
 
 function userOf(m) {
   const u = (m && m.user) || {};
-  const name = u.nickname || u.uniqueId || 'someone';
-  const key = u.uniqueId || u.id || name;
-  return { name, key };
+  const name = u.nickname || u.displayId || u.uniqueId || 'someone';
+  const key = u.uniqueId || u.displayId || u.id || name;
+  // TikTok ships the account's own gifter level in payGrade (level, name, score,
+  // upgradeNeedConsume) and the fan club level in fansClub.data.level. Pass them
+  // through untouched: no level is ever derived from diamonds.
+  const pg = (u.payGrade && typeof u.payGrade === 'object') ? u.payGrade : {};
+  const fc = (u.fansClub && u.fansClub.data) ? u.fansClub.data : null;
+  return {
+    name,
+    key,
+    level: Number(pg.level) || 0,
+    levelName: pg.name || '',
+    score: Number(pg.score) || 0,
+    upgradeNeed: Number(pg.upgradeNeedConsume) || 0,
+    fansClub: fc ? (Number(fc.level) || 0) : 0,
+  };
 }
 
 function onGift(s, m) {
@@ -254,17 +274,23 @@ function onGift(s, m) {
   s.diamonds += total;
   s.gifts += units;
   if (u.key) {
-    const cur = s.gifters.get(u.key) || { name: u.name, diamonds: 0, count: 0, top: '' };
+    const cur = s.gifters.get(u.key) || { name: u.name, diamonds: 0, count: 0, top: '', level: 0, levelName: '', score: 0, upgradeNeed: 0, fansClub: 0 };
     cur.diamonds += total;
     cur.count += 1;
     cur.name = u.name || cur.name;
     cur.top = (units > 1 ? units + '\u00d7 ' : '') + giftName;
+    if (u.level) { cur.level = u.level; cur.levelName = u.levelName; }
+    if (u.score) cur.score = u.score;
+    if (u.upgradeNeed) cur.upgradeNeed = u.upgradeNeed;
+    if (u.fansClub) cur.fansClub = u.fansClub;
     s.gifters.set(u.key, cur);
   }
   pushEvent(s, {
     t: Date.now(),
     type: 'gift',
     user: u.name,
+    level: u.level || 0,
+    fansClub: u.fansClub || 0,
     label: ' sent ' + (units > 1 ? units + '\u00d7 ' : '') + giftName,
     diamonds: total,
   });
@@ -276,11 +302,11 @@ function onChat(s, m) {
   const u = userOf(m);
   const text = String(m.content || '').slice(0, 140);
   if (!text) return;
-  pushEvent(s, { t: Date.now(), type: 'chat', user: u.name, label: ': ' + text, diamonds: 0 });
+  pushEvent(s, { t: Date.now(), type: 'chat', user: u.name, level: u.level || 0, fansClub: u.fansClub || 0, label: ': ' + text, diamonds: 0 });
 }
 
 function onLike(s, m) {
-  s.socketEvents += 1; s.lastSocketEvent = Date.now();
+  s.socketEvents += 1; s.lastSocketEvent = Date.now(); s.updatedAt = Date.now();
   const total = toNum(m.total);
   if (total !== null) s.likes = Math.max(s.likes, total);
   else s.likes += toNum(m.count) || 0;
@@ -484,10 +510,26 @@ function supportersSnapshot(s) {
       diamonds: g.diamonds,
       count: g.count,
       top: g.top,
+      level: g.level || 0,
+      levelName: g.levelName || '',
+      score: g.score || 0,
+      upgradeNeed: g.upgradeNeed || 0,
+      fansClub: g.fansClub || 0,
       fansPaid: g.diamonds * COIN_USD,
       creatorNet: g.diamonds * DIAMOND_USD,
     })),
   };
+}
+
+// Bounded exponential backoff: 3s, 6s, 12s, 24s, 48s, then 60s.
+function scheduleReconnect(s, why) {
+  s.connAttempts = Math.min((s.connAttempts || 0) + 1, 6);
+  const base = Math.min(RECONNECT_MAX_MS, RECONNECT_MIN_MS * Math.pow(2, s.connAttempts - 1));
+  s.nextConnectAt = Date.now() + base + Math.floor(Math.random() * 800);
+  if (s.state === 'live' && !s.pausedAt) {
+    s.pausedAt = Date.now();
+    log(s.handle, 'live feed paused', why || '');
+  }
 }
 
 async function dropSocket(s, keepSnapshot) {
@@ -540,8 +582,14 @@ async function connectSocket(s) {
   listen(conn, 'linkMicArmies', (m) => onArmies(s, m));
   listen(conn, 'linkMicBattleTask', (m) => onBattleTask(s, m));
   listen(conn, 'linkMicBattlePunishFinish', (m) => onBattleTask(s, m));
-  listen(conn, 'streamEnd', () => { log(s.handle, 'stream ended'); s.state = 'offline'; dropSocket(s, true); });
-  listen(conn, 'disconnected', () => { if (s.conn === conn) { s.conn = null; s.mode = 'basic'; } });
+  listen(conn, 'streamEnd', () => { log(s.handle, 'stream ended'); s.state = 'offline'; s.pausedAt = null; dropSocket(s, true); });
+  listen(conn, 'disconnected', () => {
+    if (s.conn === conn) {
+      s.conn = null;
+      s.mode = 'basic';
+      if (s.state === 'live') scheduleReconnect(s, 'socket closed');
+    }
+  });
   listen(conn, 'error', (e) => { s.error = (e && e.message) ? String(e.message).slice(0, 160) : null; });
 
   try {
@@ -549,6 +597,11 @@ async function connectSocket(s) {
     s.mode = 'full';
     s.error = null;
     s.lastSocketEvent = Date.now();
+    s.connAttempts = 0;
+    s.nextConnectAt = 0;
+    if (s.pausedAt) log(s.handle, 'live feed resumed after ' + Math.round((Date.now() - s.pausedAt) / 1000) + 's');
+    s.pausedAt = null;
+    s.feedSince = Date.now();
     log(s.handle, 'socket open');
     loadGiftCatalog(conn);
   } catch (e) {
@@ -559,6 +612,7 @@ async function connectSocket(s) {
     if (s.conn === conn) s.conn = null;
     s.mode = 'basic';
     if (/rate.?limit/i.test(msg)) s.lastConnect = Date.now() + 60 * 1000;
+    scheduleReconnect(s, 'connect failed');
   } finally {
     s.connecting = false;
     s.updatedAt = Date.now();
@@ -578,7 +632,7 @@ async function tick(s) {
 
   if (now - s.lastCheck > TICK_MS) await checkRoom(s);
 
-  if (s.state === 'live' && !s.conn && !s.connecting && now - s.lastConnect > 20 * 1000) {
+  if (s.state === 'live' && !s.conn && !s.connecting && now >= (s.nextConnectAt || 0)) {
     await connectSocket(s);
   }
 
@@ -623,6 +677,17 @@ function snapshot(s) {
     mode: s.mode,
     error: s.error,
     updatedAt: s.updatedAt || now,
+    // socket false while the room is live means the event feed is down: the page must
+    // show the gift and comment numbers as frozen, never as current.
+    feed: {
+      socket: !!s.conn,
+      pausedAt: s.pausedAt || null,
+      pausedForMs: s.pausedAt ? now - s.pausedAt : null,
+      lastEventAt: s.lastSocketEvent || null,
+      since: s.feedSince || null,
+      attempts: s.connAttempts || 0,
+      nextRetryAt: s.nextConnectAt || null,
+    },
     profile: { name: s.profile.name, avatar: s.profile.avatar, followers: s.profile.followers },
     room: { id: s.room.id, title: s.room.title, startedAt: s.room.startedAt },
     metrics: {
@@ -678,6 +743,11 @@ const server = http.createServer(async (req, res) => {
       mode: s && s.mode,
       socket: !!(s && s.conn),
       socketEvents: s && s.socketEvents,
+      pausedAt: s && s.pausedAt,
+      pausedForMs: s && s.pausedAt ? Date.now() - s.pausedAt : null,
+      attempts: s && s.connAttempts,
+      nextRetryAt: s && s.nextConnectAt,
+      lastEventAt: s && s.lastSocketEvent,
       error: s && s.error,
       room: s && s.raw,
     }, null, 1), 'application/json');
